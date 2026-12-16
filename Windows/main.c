@@ -23,7 +23,7 @@ typedef struct {Device d[N];int n;} List;
 static List data,next;
 static HWND win;
 static NOTIFYICONDATAW ni;
-static int busy,started,alerts,limit,radio,settings,scroll,expanded=-1,height,manual,active,login;
+static int busy,started,alerts,limit,radio,settings,scroll,expanded=-1,height,manual,active,login,focused;
 static UINT recreate;
 static HFONT normal;
 static WCHAR stamp[64];
@@ -114,42 +114,199 @@ static int g435(HANDLE h){
   val=frame(h,128,(U[]){80,65,6,5,1,0,49},7,350);
  frame(h,133,&two,1,60);return val<0?-1:val;
 }
+// G435 revision 046D:0ACB uses a feature-report bridge. It can briefly interrupt audio,
+// so it is only entered from an explicitly requested manual scan (see README).
+static int classicBridge(HANDLE h,U op,const U*body,int n){
+ U b[515];ZeroMemory(b,sizeof(b));b[0]=6;b[1]=op;b[2]=3;
+ if(n<0||n>512)return 0;if(n)memcpy(b+3,body,n);
+ if(transfer(h,b,sizeof(b),1,900)!=sizeof(b))return 0;
+ ULONGLONG until=GetTickCount64()+700;
+ while(GetTickCount64()<until){
+  U ack[8];int left=(int)(until-GetTickCount64());if(left<=0)break;
+  int got=transfer(h,ack,8,0,left);if(got<=0)break;
+  if(got>=2&&ack[0]==6&&(ack[1]==0x5a||ack[1]==0xfe))return 1;
+ }
+ return 0;
+}
+static int classicFeature(HANDLE h,U*r){
+ U b[64];ZeroMemory(b,sizeof(b));b[0]=6;
+ if(!HidD_GetFeature(h,b,64))return 0;
+ memcpy(r,b,64);return 1;
+}
+enum {REQ_ANY,REQ_STATUS,REQ_BATTERY};
+static int classicMatch(const U*r,int mode,U seq){
+ static const U status[]={2,0,0xe3};
+ if(mode==REQ_STATUS)return hasBytes(r,64,status,3);
+ if(mode==REQ_BATTERY){U tag[]={7,0,6,(U)(seq|0x80)};return hasBytes(r,64,tag,4);}
+ return 1;
+}
+static int classicRequest(HANDLE h,const U*body,int n,int mode,U seq,U*out){
+ U packet[16];if(n<0||n>12)return 0;packet[0]=(U)n;packet[1]=0;memcpy(packet+2,body,n);
+ if(!classicBridge(h,4,packet,n+2))return 0;
+ for(int i=0;i<30;i++){
+  Sleep(30);U r[64];if(!classicFeature(h,r))return 0;
+  if(r[1]==0xff)continue;
+  if(classicMatch(r,mode,seq)){if(out)memcpy(out,r,64);return 1;}
+ }
+ return 0;
+}
+static int classicBattery(HANDLE h,U seq){
+ U ask[]={0x50,0x41,6,seq,1,0,0x31},r[64];
+ if(!classicRequest(h,ask,7,REQ_BATTERY,seq,r))return -1;
+ return headsetVoltage(r,64);
+}
+static int g435Classic(HANDLE h){
+ static const U status[]={0x50,0x41,14,1,1,0xe3};
+ static const U unlock[]={0x50,0x41,14,3,2,0xe1,1};
+ static const U ready[]={2,0,0xe3,1};
+ int mv=-1;
+ if(classicBridge(h,1,NULL,0)){
+  U r[64];
+  for(int i=0;i<12;i++)if(!classicFeature(h,r)||r[1]==0xff)break;
+  if(classicRequest(h,status,6,REQ_STATUS,0,r)&&hasBytes(r,64,ready,4)){
+   mv=classicBattery(h,2);
+   if(mv<0&&classicRequest(h,unlock,7,REQ_ANY,0,r))mv=classicBattery(h,4);
+  }
+ }
+ for(int i=0;i<2;i++)if(classicBridge(h,8,NULL,0))break;
+ return mv;
+}
+// JM03 receivers expose input, output and feature reports as separate top-level HID
+// collections. 25A7:FA7C sends the 17-byte request as a feature report on 0xFF02 and
+// delivers the reply on the input-only 0xFF01 collection. Rukh uses an output report.
+static int ardorRead(HANDLE out,HANDLE in,int feature,U*reply,int n){
+ U req[17]={8,4};req[16]=73;int got=0;
+ if(feature){
+  if(out==INVALID_HANDLE_VALUE||in==INVALID_HANDLE_VALUE)return 0;
+  if(!HidD_SetFeature(out,req,17))return 0;
+  got=transfer(in,reply,n,0,800);
+ }else{
+  if(out==INVALID_HANDLE_VALUE)return 0;
+  if(transfer(out,req,17,1,400)==17)got=transfer(out,reply,n,0,600);
+ }
+ return got;
+}
+// SONiX 2.4G keyboards (Attack Shark X85 and compatible models). Only the read-only
+// battery command is sent, on the 33-byte FF60 vendor collection. The radio may need
+// one request to wake, hence two attempts; a zero level means "not available".
+static int sonixRead(HANDLE h){
+ U req[33],junk[33];sonixQuery(req,33);
+ for(int attempt=0;attempt<2;attempt++){
+  while(transfer(h,junk,33,0,0)>0){}
+  if(transfer(h,req,33,1,500)!=33)continue;
+  ULONGLONG until=GetTickCount64()+650;
+  while(GetTickCount64()<until){
+   int left=(int)(until-GetTickCount64());U reply[33]={0};
+   int got=transfer(h,reply,33,0,left);if(got<=0)break;
+   int level=sonixLevel(reply,got);if(level>=0)return level;
+  }
+ }
+ return -1;
+}
+typedef struct {
+ unsigned code;
+ WCHAR name[160];
+ WCHAR input[512],feature[512],output[512],classic[512],modern[512],sonix[512];
+} Receiver;
+#define MAX_REC 32
+static Receiver recs[MAX_REC];
+static int recCount;
+static int sonixDongle(unsigned code){
+ return code==0x0c45fefe||code==0x0c45fdfd||code==0x05ac024f;
+}
+static int wirelessName(const WCHAR*text){
+ if(!text||!*text)return 0;
+ WCHAR s[256];lstrcpynW(s,text,256);CharLowerBuffW(s,lstrlenW(s));
+ static const WCHAR*keys[]={L"wireless",L"receiver",L"2.4g",L"2,4g",L"lightspeed",L"dongle",L"радиоприём",L"радиоприем",L"беспровод"};
+ for(int i=0;i<(int)(sizeof(keys)/sizeof(keys[0]));i++)if(wcsstr(s,keys[i]))return 1;
+ return 0;
+}
+static void trimName(WCHAR*s){
+ int n=(int)wcslen(s);while(n&&(s[n-1]==L' '||s[n-1]==L'\t'||s[n-1]==L'\r'||s[n-1]==L'\n'))s[--n]=0;
+ WCHAR*a=s;while(*a==L' '||*a==L'\t')a++;if(a!=s)memmove(s,a,((size_t)wcslen(a)+1)*sizeof(WCHAR));
+}
+static Receiver*receiverFor(unsigned code,const WCHAR*product){
+ int classic=code==0x046d0acb,modern=code==0x046d0adf,edge=code==0x25a7fa7c,rukh=code==0x3554f53e;
+ int sonix=sonixDongle(code);
+ if(!classic&&!modern&&!edge&&!rukh&&!sonix&&!wirelessName(product))return NULL;
+ Receiver*r=NULL;for(int i=0;i<recCount;i++)if(recs[i].code==code){r=recs+i;break;}
+ if(!r){
+  if(recCount>=MAX_REC)return NULL;
+  r=recs+recCount++;ZeroMemory(r,sizeof(*r));r->code=code;
+  if(classic||modern)wcscpy(r->name,L"Logitech G435");
+  else if(edge)wcscpy(r->name,L"ARDOR Edge Air Ultra");
+  else if(rukh)wcscpy(r->name,L"ARDOR Rukh");
+  else if(code==0x0c45fefe)wcscpy(r->name,L"Attack Shark X85"); // model confirmed by the owner of this PC
+  else if(sonix){lstrcpynW(r->name,product,160);trimName(r->name);if(!r->name[0])wcscpy(r->name,L"Клавиатура 2.4G");}
+  else{lstrcpynW(r->name,product,160);trimName(r->name);if(!r->name[0])wcscpy(r->name,L"USB-приёмник");}
+ }
+ return r;
+}
 static void receivers(void){
  GUID g;HidD_GetHidGuid(&g);
  HDEVINFO h=SetupDiGetClassDevsW(&g,NULL,NULL,DIGCF_DEVICEINTERFACE|DIGCF_PRESENT);
  if(h==INVALID_HANDLE_VALUE)return;
- SP_DEVICE_INTERFACE_DATA face={sizeof(face)};
+ recCount=0;SP_DEVICE_INTERFACE_DATA face={sizeof(face)};
  for(int i=0;SetupDiEnumDeviceInterfaces(h,NULL,&g,i,&face);i++){
   BYTE buf[4096];PSP_DEVICE_INTERFACE_DETAIL_DATA_W det=(void*)buf;det->cbSize=sizeof(*det);
   if(!SetupDiGetDeviceInterfaceDetailW(h,&face,det,sizeof(buf),NULL,NULL))continue;
-  WCHAR*path=det->DevicePath;unsigned v,pid;
-  WCHAR normalized[128];lstrcpynW(normalized,path,128);CharLowerBuffW(normalized,lstrlenW(normalized));
-  if(swscanf(normalized,L"\\\\?\\hid#vid_%x&pid_%x",&v,&pid)!=2)continue;
-  unsigned code=v*65536+pid;
-  int old=code==0x046d0acb,head=old||code==0x046d0adf,edge=code==0x25a7fa7c;
-  if(!head&&!edge&&code!=0x3554f53e)continue;
-  WCHAR key[32];swprintf(key,32,L"%04X:%04X",v,pid);
-  Device*d=entry(key,head?L"Logitech G435":edge?L"ARDOR Edge Air Ultra":L"ARDOR Rukh");if(!d||d->p>=0)continue;
-  swprintf(d->detail,180,L"USB %ls · %ls",key,old?L"Заряд доступен через Bluetooth":L"Приёмник · прямой опрос по запросу");
-  if(old||!active)continue;
-  swprintf(d->detail,180,L"USB %ls · Нет ответа о заряде",key);
-  HANDLE f=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
+  HANDLE f=CreateFileW(det->DevicePath,0,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
   if(f==INVALID_HANDLE_VALUE)continue;
-  PHIDP_PREPARSED_DATA prep;HIDP_CAPS caps={0};
-  if(HidD_GetPreparsedData(f,&prep)){HidP_GetCaps(prep,&caps);HidD_FreePreparsedData(prep);}
-  if(head&&caps.UsagePage==0xff00&&caps.InputReportByteLength==65&&caps.OutputReportByteLength==65){
-   d->p=g435(f);d->est=1;
-  }else if(!head&&(caps.UsagePage==0xff02||caps.UsagePage==0xff01)&&caps.InputReportByteLength==17&&
-       (edge?caps.FeatureReportByteLength:caps.OutputReportByteLength)==17){
-   U b[17]={8,4};b[16]=73;
-   if(edge?HidD_SetFeature(f,b,17):transfer(f,b,17,1,400)==17){
-    d->p=mouseLevel(b,transfer(f,b,17,0,600));if(d->p>=0)d->charge=b[5]>1&&b[7];
-   }
-  }
-  CloseHandle(f);
-  if(d->p>=0){d->connected=1;swprintf(d->detail,180,L"USB %ls · %ls",key,head?L"Оценка по напряжению":d->charge?L"Заряжается":L"От батареи");}
+  HIDD_ATTRIBUTES attr={sizeof(attr)};HIDP_CAPS caps={0};WCHAR product[160]={0};PHIDP_PREPARSED_DATA prep=NULL;
+  BOOL ok=HidD_GetAttributes(f,&attr)&&attr.VendorID;
+  if(ok){HidD_GetProductString(f,product,sizeof(product));product[159]=0;trimName(product);}
+  if(ok&&HidD_GetPreparsedData(f,&prep)){ok=HidP_GetCaps(prep,&caps);HidD_FreePreparsedData(prep);}else ok=0;
+  CloseHandle(f);if(!ok)continue;
+  unsigned code=((unsigned)attr.VendorID<<16)|attr.ProductID;
+  if(code==0x25a7fa7b||code==0x3554f53d)continue; // wired siblings of the supported receivers
+  Receiver*r=receiverFor(code,product);if(!r)continue;
+  const WCHAR*path=det->DevicePath;
+  int edge=code==0x25a7fa7c,rukh=code==0x3554f53e;
+  if(sonixDongle(code)&&caps.UsagePage==0xff60&&caps.Usage==0x61&&caps.InputReportByteLength==33&&caps.OutputReportByteLength==33&&!r->sonix[0])lstrcpynW(r->sonix,path,512);
+  if((edge||rukh)&&caps.UsagePage==0xff01&&caps.InputReportByteLength==17&&!r->input[0])lstrcpynW(r->input,path,512);
+  if(edge&&caps.UsagePage==0xff02&&caps.FeatureReportByteLength==17&&!r->feature[0])lstrcpynW(r->feature,path,512);
+  if(rukh&&caps.UsagePage==0xff01&&caps.OutputReportByteLength==17&&!r->output[0])lstrcpynW(r->output,path,512);
+  if(code==0x046d0adf&&caps.UsagePage==0xff00&&caps.InputReportByteLength==65&&caps.OutputReportByteLength==65&&!r->modern[0])lstrcpynW(r->modern,path,512);
+  if(code==0x046d0acb&&caps.UsagePage==0xffc0&&caps.InputReportByteLength==8&&caps.OutputReportByteLength==515&&caps.FeatureReportByteLength==64&&!r->classic[0])lstrcpynW(r->classic,path,512);
  }
  SetupDiDestroyDeviceInfoList(h);
+ for(int i=0;i<recCount;i++){
+  Receiver*r=recs+i;WCHAR key[32];swprintf(key,32,L"%04X:%04X",r->code>>16,r->code&65535);
+  Device*d=entry(key,r->name);if(!d)break;
+  int classic=r->code==0x046d0acb,modern=r->code==0x046d0adf,edge=r->code==0x25a7fa7c,rukh=r->code==0x3554f53e;
+  int headset=classic||modern;int ardor=edge||rukh;
+  int sonix=sonixDongle(r->code);
+  if(!headset&&!ardor&&!sonix){swprintf(d->detail,180,L"USB %ls · Приёмник найден · заряд недоступен",key);continue;}
+  if(sonix){
+   swprintf(d->detail,180,L"USB %ls · Клавиатура · %ls",key,active?L"нет ответа о заряде":L"опрос по кнопке «Обнаружить»");
+   if(!active||!r->sonix[0])continue;
+   HANDLE f=CreateFileW(r->sonix,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
+   if(f==INVALID_HANDLE_VALUE)continue;
+   int level=sonixRead(f);CloseHandle(f);
+   if(level>0){d->p=level;d->connected=1;swprintf(d->detail,180,L"USB %ls · Клавиатура · Заряд от приёмника",key);}
+   else if(level==0)swprintf(d->detail,180,L"USB %ls · Клавиатура · Заряд неизвестен (режим 2.4G?)",key);
+   continue;
+  }
+  swprintf(d->detail,180,L"USB %ls · Приёмник · %ls",key,active?L"нет ответа о заряде":L"опрос по кнопке «Обнаружить»");
+  if(!active)continue;
+  if(headset){
+   const WCHAR*path=modern?r->modern:r->classic;
+   if(!*path)continue;
+   HANDLE f=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
+   if(f==INVALID_HANDLE_VALUE)continue;
+   if(modern)d->p=g435(f);else{int mv=g435Classic(f);if(mv>=0)d->p=headsetPercent(mv);}
+   CloseHandle(f);
+   if(d->p>=0){d->est=1;d->connected=1;swprintf(d->detail,180,L"USB %ls · Оценка по напряжению",key);}
+  }else{
+   int feature=edge;HANDLE out=INVALID_HANDLE_VALUE,in=INVALID_HANDLE_VALUE;
+   out=CreateFileW(feature?r->feature:r->output,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,feature?0:FILE_FLAG_OVERLAPPED,NULL);
+   if(feature&&r->input[0])in=CreateFileW(r->input,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
+   U reply[17]={0};int got=ardorRead(out,in,feature,reply,17);
+   if(out!=INVALID_HANDLE_VALUE)CloseHandle(out);if(in!=INVALID_HANDLE_VALUE)CloseHandle(in);
+   int p=mouseLevel(reply,got);if(p>=0){d->p=p;d->charge=reply[5]>1&&reply[7];}
+   if(d->p>=0){d->connected=1;swprintf(d->detail,180,L"USB %ls · %ls",key,d->charge?L"Заряжается":L"От батареи");}
+  }
+ }
 }
 static DWORD WINAPI scanThread(void*param){
  ZeroMemory(&next,sizeof(next));scanBT();receivers();PostMessageW(win,DONE,0,0);return 0;
@@ -292,7 +449,9 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   }return 0;
  case WM_PAINT:paint();return 0;
  case WM_ERASEBKGND:return 1;
- case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE)ShowWindow(h,SW_HIDE);return 0;
+ case WM_ACTIVATE:
+  if(LOWORD(wp)==WA_INACTIVE){if(focused)ShowWindow(h,SW_HIDE);focused=0;}else focused=1;
+  return 0;
  case WM_KEYDOWN:if(wp==VK_ESCAPE)ShowWindow(h,SW_HIDE);return 0;
  case WM_LBUTTONUP:click(LOWORD(lp),HIWORD(lp));return 0;
  case WM_MOUSEWHEEL:if(!settings&&data.n>5){scroll=max(0,min(data.n-5,scroll+(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1)));expanded=-1;arrange();}return 0;
@@ -307,7 +466,7 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE prev,LPWSTR args,int style){
  HANDLE lock=CreateMutexW(NULL,FALSE,L"Local\\ZaryadTrayV1");
  if(lock&&GetLastError()==ERROR_ALREADY_EXISTS){HWND h=FindWindowW(L"ZaryadTrayV1",NULL);if(h)PostMessageW(h,TRAY,1,WM_LBUTTONUP);return 0;}
  started=get(L"Started",0);limit=get(L"Threshold",20);if(limit<1||limit>99)limit=20;
- alerts=get(L"Alerts",0);radio=get(L"Radio",0);
+ alerts=get(L"Alerts",0);radio=get(L"Radio",1);
  DWORD bytes=0;login=RegGetValueW(HKEY_CURRENT_USER,RUN,L"Zaryad",RRF_RT_REG_SZ,NULL,NULL,&bytes)==0;
  recreate=RegisterWindowMessageW(L"TaskbarCreated");
  WNDCLASSW cls={0};cls.hInstance=app;cls.lpszClassName=L"ZaryadTrayV1";cls.lpfnWndProc=proc;cls.hCursor=LoadCursor(NULL,IDC_ARROW);
