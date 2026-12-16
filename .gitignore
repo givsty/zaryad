@@ -1,0 +1,5 @@
+.DS_Store
+zigcache/
+ziglocal/
+Windows/*.exe
+Windows/tests
